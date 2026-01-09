@@ -21,6 +21,14 @@ class EventBus @JvmOverloads constructor(
     private val threadSaftey: Boolean = true
 ) {
     class Subscriber(val obj: Any, val priority: Int, private val invoker: InvokerType.SubscriberMethod?) {
+        @Volatile
+        var cancelled: Boolean = false
+            private set
+
+        fun cancel() {
+            cancelled = true
+        }
+
         @Throws(Exception::class)
         operator fun invoke(arg: Any?) {
             invoker!!.invoke(arg)
@@ -79,7 +87,13 @@ class EventBus @JvmOverloads constructor(
             for (method in currentClass.declaredMethods) {
                 if (method.getAnnotation(Subscribe::class.java) == null)
                     continue
-                subscribers[method.parameterTypes[0]]?.remove(Subscriber(obj, -1, null))
+                val subscriberList = subscribers[method.parameterTypes[0]] ?: continue
+                val dummy = Subscriber(obj, -1, null)
+                val index = subscriberList.indexOf(dummy)
+                if (index >= 0) {
+                    subscriberList[index].cancel()
+                    subscriberList.removeAt(index)
+                }
             }
             currentClass = currentClass.superclass
         }
@@ -91,6 +105,7 @@ class EventBus @JvmOverloads constructor(
     fun post(event: Any) {
         val events = getSubscribedEvents(event.javaClass) ?: return
         events.forEach {
+            if (it.cancelled) return@forEach
             try {
                 it.invoke(event)
             } catch (ex: Exception) {
@@ -106,6 +121,7 @@ class EventBus @JvmOverloads constructor(
         val events = getSubscribedEvents(T::class.java) ?: return
         val event = supplier()
         events.forEach {
+            if (it.cancelled) return@forEach
             it.invoke(event)
         }
     }

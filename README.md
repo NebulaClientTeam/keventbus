@@ -1,109 +1,123 @@
 # KEventBus
-JVM Eventbus focused on thread-safety and performance. Including update to a newer kotlin version, race condition fix, and superclass subscriber inheritance.
 
-Nebla Klint private technologia
+A fast, thread-safe JVM event bus built for Java 25 and Kotlin.
 
-## Registering
-**Kotlin**
+## Overview
+
+KEventBus dispatches events to annotated methods and programmatic listeners with lock-free reads, zero `sun.misc.Unsafe` usage, and no runtime dependencies beyond the Kotlin standard library.
+
+- **Java 25 bytecode invokers:** Generates hidden `Subscriber` subclasses directly with the standard Class-File API (`java.lang.classfile`) and `MethodHandles.Lookup.defineHiddenClass`, supporting `private`, `protected`, package-private, `public`, `static`, and `native` listener methods without reflection overhead on dispatch.
+- **Tiered dispatch compilation:** Dispatches over immutable `Subscriber[]` snapshots and promotes hot dispatch tables to `CONSTANT_Dynamic`-backed hidden dispatchers so the JIT can devirtualize and inline across distinct listener classes.
+- **Cached class scanning:** Scans class hierarchies, validates `@Subscribe` signatures, deduplicates overrides, and builds invoker factories once per class via `ClassValue`.
+- **Full inheritance support:** Supports `private` parent handlers, `open`/`override` deduplication (with or without re-declaring `@Subscribe`), generic bridge methods and `TypeVariable` resolution, interface default methods, `@JvmStatic` on Kotlin `object`s, and static class registration.
+- **Idempotent identity-based registration:** Tracks listeners by object identity (`===`) so duplicate `register()` calls are safe no-ops and mutable `hashCode()` implementations never break `unregister()`.
+- **Polymorphic event dispatch:** Subscribe to concrete classes, `abstract`/`sealed` base classes, or interfaces with pre-merged priority ordering.
+- **Sub-keyed routing:** Route events in O(1) by sub-key via `KeyedEvent<K>`, `@Subscribe(keys = [...])`, or explicit `post(event, key)`, including subtype matching for non-final `Class<*>` keys.
+- **Cancellation awareness:** Built-in `Cancellable` support, pluggable typed `cancellationCheck<T>`, and `@Subscribe(receiveCancelled = false)`.
+- **Typed `EventChannel<T>` handles:** Cache a channel per event class for direct hot-path posting and lazy event construction via `hasSubscribers` or `post { ... }`.
+- **Programmatic & one-shot subscriptions:** `subscribe<T>` and thread-safe CAS `subscribeOnce<T>` (with optional predicates and owner binding) returning `AutoCloseable` `Subscription` handles.
+
+## Requirements
+
+- Java 25+
+
+## Usage
+
+### Kotlin
+
 ```kotlin
-// Create eventbus
-private val eventBus = eventbus {
-    invoker { LMFInvoker() }
-    exceptionHandler { exception -> println("Error occurred in method: ${exception.message}")  }
+import zip.nebula.eventbus.*
+
+class ChatEvent(val message: String, override var cancelled: Boolean = false) : Cancellable
+
+val bus = eventBus {
+    exceptionHandler { event, exception ->
+        println("Error handling ${event::class.simpleName}: ${exception.message}")
+    }
 }
 
-// Method you would like to subscribe to an event
-// Param #1 is MessagedReceivedEvent therefore this method will be subscribed to that class
-@Subscribe
-fun `subscribed method`(event: MessageReceivedEvent) {
-    // do something
+class ChatListener {
+    @Subscribe(priority = 10)
+    private fun onChat(event: ChatEvent) {
+        if (event.message.startsWith("spam")) event.cancelled = true
+    }
+
+    @Subscribe(priority = 0, receiveCancelled = false)
+    private fun onCleanChat(event: ChatEvent) {
+        println(event.message)
+    }
+}
+
+val listener = ChatListener()
+bus.register(listener)
+val cancelled = bus.post(ChatEvent("hello"))
+bus.unregister(listener)
+```
+
+### Typed Channels & Lazy Posting
+
+```kotlin
+val tickChannel = bus.channel<TickEvent>()
+
+if (tickChannel.hasSubscribers) {
+    tickChannel.post(TickEvent())
+}
+
+// Construct only when subscribers exist
+tickChannel.post { TickEvent() }
+```
+
+### Sub-Keyed Routing
+
+```kotlin
+class PacketEvent(val packet: Any) : KeyedEvent<Class<*>> {
+    override val eventKey: Class<*> get() = packet.javaClass
+}
+
+class BlockListener {
+    @Subscribe(keys = [BlockUpdatePacket::class, ChunkPacket::class])
+    private fun onBlockPacket(event: PacketEvent) {
+        // Invoked only for BlockUpdatePacket and ChunkPacket
+    }
+}
+```
+
+### Lambda & One-Shot Subscriptions
+
+```kotlin
+val sub: Subscription = bus.subscribe<ChatEvent>(priority = 5, owner = this) { event ->
     println(event.message)
 }
-...
-// Register all the @Subscribe 'd methods inside of an instance
-eventBus.register(this)
+sub.unsubscribe() // Or bus.unregister(this)
 
+bus.subscribeOnce<ChatEvent>(predicate = { it.message.contains("Done") }) { event ->
+    println("Matched once: ${event.message}")
+}
 ```
-**Java**
+
+### Java
+
 ```java
-// Create eventbus
-private EventBus eventBus = new EventBus(new LMFInvoker(), e -> {
-    System.out.println("Error occurred in method: " + e.getMessage());
-});
+EventBus bus = new EventBus();
+EventChannel<MyEvent> channel = bus.channel(MyEvent.class);
 
-// Method you would like to subscribe to an event
-// Param #1 is MessagedReceivedEvent therefore this method will be subscribed to that class
-@Subscribe
-public void subscribedMethod(MessageReceivedEvent event) {
-    System.out.println(event.getMessage());
+bus.register(listener);
+channel.post(new MyEvent());
+
+try (Subscription sub = channel.subscribe(0, true, null, null, event -> {
+    // handle event
+})) {
+    channel.post(new MyEvent());
 }
-...
-// Register all the @Subscribe 'd methods inside of an instance        
-eventBus.register(this)
-```
-## Posting
-**Kotlin**
-```kotlin
-// Post all methods subscribed to the event `MessageReceivedEvent`
-eventBus.post(MessageReceivedEvent("Hello world"))
-```
-**Java**
-```java 
-// Post all methods subscribed to the event `MessageReceivedEvent`
-eventBus.post(new MessageReceivedEvent("Hello world"));
-```
-## Unregistering
-**Kotlin**
-```kotlin
-// Remove all @Subscribe 'd methods from an instance
-eventBus.unregister(this)
-```
-**Java**
-```java
-// Remove all @Subscribe 'd methods from an instance
-eventBus.unregister(this)
 ```
 
-## Inheritance Support
-When registering a class, `@Subscribe` methods from superclasses are automatically registered. All `@Subscribe` methods must be `final`.
+## Building & Testing
 
-**Kotlin**
-```kotlin
-open class ParentListener {
-    @Subscribe
-    final fun onEvent(event: MyEvent) {
-        // Parent handles event
-    }
-}
-
-class ChildListener : ParentListener() {
-    @Subscribe
-    final fun onOtherEvent(event: OtherEvent) {
-        // Child handles different event
-    }
-}
-
-// Registering ChildListener will register both onEvent and onOtherEvent
-eventBus.register(ChildListener())
+```bash
+./gradlew test
+./gradlew jmh
 ```
 
-**Java**
-```java
-public class ParentListener {
-    @Subscribe
-    public final void onEvent(MyEvent event) {
-        // Parent handles event
-    }
-}
+## License
 
-public class ChildListener extends ParentListener {
-    @Subscribe
-    public final void onOtherEvent(OtherEvent event) {
-        // Child handles different event
-    }
-}
-
-// Registering ChildListener will register both onEvent and onOtherEvent
-eventBus.register(new ChildListener());
-```
-
+MIT — see [LICENSE](LICENSE).
